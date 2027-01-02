@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 from datetime import date, datetime, timedelta, timezone
 from collections import Counter
 from flask import Blueprint, current_app, render_template, request, redirect, url_for, flash, session, abort, g, Response, jsonify
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.exceptions import BadRequest, HTTPException
 from werkzeug.utils import secure_filename
@@ -46,6 +47,8 @@ CAPTCHA_TTL_SECONDS = 300          # 5 minutes
 CAPTCHA_VERIFIED_TTL_SECONDS = 600 # 10 minutes
 CAPTCHA_MAX_ATTEMPTS = 5
 CAPTCHA_COOLDOWN_SECONDS = 300     # 5 minutes
+ADS_CLICK_PASS_SALT = "ads-click-pass"
+ADS_CLICK_PASS_TTL_SECONDS = 30    # 30 seconds
 
 
 def _get_captcha_store(key):
@@ -723,11 +726,54 @@ def _insert_visit_within_cap(link, values):
     return True
 
 
-def _link_expiry_response(link):
+def _ads_click_pass_serializer() -> URLSafeTimedSerializer:
+    """Return a timed serializer scoped exclusively to ads click-pass tokens."""
+    return URLSafeTimedSerializer(current_app.secret_key, salt=ADS_CLICK_PASS_SALT)
+
+
+def _generate_ads_click_pass(code: str, target_url: str) -> str:
+    """Sign a short-lived pass proving a visit was just admitted for (code, target_url)."""
+    return _ads_click_pass_serializer().dumps({"code": code, "target": target_url})
+
+
+def _has_valid_ads_click_pass(token, code: str, target_url: str) -> bool:
+    """Verify a signed ads click-pass token against code, target_url, and TTL."""
+    if not token or not isinstance(token, str):
+        return False
+    try:
+        data = _ads_click_pass_serializer().loads(
+            token, max_age=ADS_CLICK_PASS_TTL_SECONDS
+        )
+    except (BadSignature, SignatureExpired):
+        return False
+    if not isinstance(data, dict):
+        return False
+    token_code = data.get("code")
+    token_target = data.get("target")
+    if not isinstance(token_code, str) or not isinstance(token_target, str):
+        return False
+    return hmac.compare_digest(token_code, code) and hmac.compare_digest(
+        token_target, target_url
+    )
+
+
+def _build_show_ads_url(link, code: str, target_url: str) -> str:
+    """Build the /ads/<code> redirect URL, adding a signed pass when max_clicks is set."""
+    max_clicks = link["max_clicks"] if "max_clicks" in link.keys() else None
+    if max_clicks is not None:
+        return url_for(
+            "links.show_ads",
+            code=code,
+            target=target_url,
+            click_pass=_generate_ads_click_pass(code, target_url),
+        )
+    return url_for("links.show_ads", code=code, target=target_url)
+
+
+def _link_expiry_response(link, check_click_cap: bool = True):
     """Return a 410 response if the link has expired or hit its click cap, else None.
 
-    Shared by redirect_link() and password_protected() so password-protected links
-    expire exactly like regular links.
+    Shared by redirect_link(), password_protected(), verify_captcha(), and show_ads().
     """
     # Check Expiration
     if link["expires_at"]:
@@ -739,14 +785,15 @@ def _link_expiry_response(link):
             pass  # Invalid date format, ignore
 
     # Check click cap: reached cap is treated as expired
-    max_clicks = link["max_clicks"] if "max_clicks" in link.keys() else None
-    if max_clicks is not None:
-        click_count = query_db(
-            "SELECT COUNT(*) as count FROM visits WHERE link_id = ?",
-            [link["id"]], one=True,
-        )["count"]
-        if click_count >= max_clicks:
-            return _link_unavailable_response(CLICK_LIMIT_MESSAGE)
+    if check_click_cap:
+        max_clicks = link["max_clicks"] if "max_clicks" in link.keys() else None
+        if max_clicks is not None:
+            click_count = query_db(
+                "SELECT COUNT(*) as count FROM visits WHERE link_id = ?",
+                [link["id"]], one=True,
+            )["count"]
+            if click_count >= max_clicks:
+                return _link_unavailable_response(CLICK_LIMIT_MESSAGE)
 
     return None
 
@@ -1088,7 +1135,7 @@ def redirect_link(code):
         return redirect(target_url)
 
     # Free and Elite users must see advertisements.
-    return redirect(url_for("links.show_ads", code=code, target=target_url))
+    return redirect(_build_show_ads_url(link, code, target_url))
 
 
 def _get_allowed_link_targets(link) -> set:
@@ -1122,8 +1169,12 @@ def show_ads(code):
     if paused_response is not None:
         return paused_response
 
-    # Check expiration and maximum click limit
-    expiry_response = _link_expiry_response(link)
+    # Check expiration and maximum click limit.
+    # Allow a freshly admitted redirect from /r/<code> or /p/<code> to complete
+    # the N-th click without failing its own max_clicks re-check (#293).
+    click_pass = request.args.get("click_pass")
+    has_valid_pass = _has_valid_ads_click_pass(click_pass, code, target_url)
+    expiry_response = _link_expiry_response(link, check_click_cap=not has_valid_pass)
     if expiry_response is not None:
         return expiry_response
 
@@ -1393,7 +1444,7 @@ def password_protected(code):
                     return redirect(target_url)
 
                 return redirect(
-                    url_for("links.show_ads", code=code, target=target_url)
+                    _build_show_ads_url(link, code, target_url)
                 )
             else:
                 record_auth_failure("link_password", code)
