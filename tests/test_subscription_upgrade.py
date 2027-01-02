@@ -127,9 +127,16 @@ def test_invalid_subscription_plan_is_rejected(client, user_id, plan):
         flashes = sess.get("_flashes", [])
 
     assert any(
-        "invalid" in message.lower()
+        category == "danger" and "invalid" in message.lower()
         for category, message in flashes
     )
+
+    redirected = client.get(response.location)
+    assert redirected.status_code == 200
+    html = redirected.get_data(as_text=True)
+    assert "alert alert-danger" in html
+    assert "alert-error" not in html
+    assert "Invalid subscription plan selected. Please try again." in html
 
 
 def test_subscription_expiry_is_timezone_aware_utc(client, user_id):
